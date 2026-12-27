@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>LENZ mapper</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0d12;--panel:#151922;--line:#262b36;--ink:#e8eaf0;--dim:#8a90a0;--acc:#38e0b0;--warn:#ffb547;--bad:#ff5d6c}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,system-ui,sans-serif;-webkit-user-select:none;user-select:none}
+main{max-width:640px;margin:0 auto;padding:calc(14px + env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) 40px max(16px,env(safe-area-inset-left))}
+h1{font-size:24px;margin:0}
+.sub{color:var(--dim);margin:2px 0 12px;font-size:15px}
+button{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px;min-height:44px}
+button.on{border-color:var(--acc);color:var(--acc)}
+#start{width:100%;background:var(--acc);color:#04140f;border:0;font-weight:700;font-size:18px;min-height:52px}
+#start.stop{background:var(--bad);color:#fff}
+.row{display:flex;gap:8px;align-items:center;margin:10px 0;flex-wrap:wrap}
+.row button{flex:1}
+canvas{width:100%;height:min(62vh,520px);display:block;border-radius:12px;background:#06080c;touch-action:none}
+.read{display:flex;justify-content:space-between;gap:8px;margin:8px 2px;font-variant-numeric:tabular-nums;font-size:14px;color:var(--dim)}
+.read b{color:var(--ink)}
+#scan{width:100%;min-height:72px;font-size:20px;font-weight:700;background:#1b2130;border:2px solid var(--line);margin-top:6px}
+#scan.live{background:var(--acc);color:#04140f;border-color:var(--acc)}
+#msg{font-size:14px;color:var(--dim);min-height:20px;margin-top:6px}
+label{color:var(--dim);font-size:14px}
+input[type=range]{flex:1;accent-color:var(--acc)}
+ol{padding-left:20px;color:var(--dim);font-size:15px}
+</style>
+</head>
+<body>
+<main>
+<h1>LENZ mapper</h1>
+<p class="sub">Stand still. Hold Scan. Turn slowly. Watch your room appear.</p>
+
+<button id="start">Start</button>
+<div class="row">
+  <button id="v3d" class="on">3D</button>
+  <button id="vtop">Top</button>
+  <button id="cal">Calibrate</button>
+  <button id="clear">Clear</button>
+</div>
+
+<canvas id="view"></canvas>
+<div class="read"><span>Pointing <b id="dir">–</b></span><span>Echo <b id="dist">–</b></span><span><b id="count">0</b> dots</span></div>
+<button id="scan">Hold to scan</button>
+<div id="msg">Tap Start, allow microphone and motion.</div>
+
+<div class="row"><label for="minr">Ignore closer than <b id="minrv">0.40</b> m</label><input id="minr" type="range" min="0.25" max="1.2" step="0.05" value="0.4"></div>
+
+<ol>
+  <li>Silent switch off, volume up. Tap <b>Start</b>, allow mic and motion.</li>
+  <li>Hold the phone flat, screen up, <b>bottom edge pointing away from you</b>.</li>
+  <li>Hold <b>Scan</b> and turn slowly in a full circle (about 20 seconds). Keep your feet in one spot.</li>
+  <li>Switch to <b>Top</b> to see the floor plan. Walls show up as lines of dots.</li>
+  <li>Tilt up and down while scanning to catch the floor and ceiling.</li>
+</ol>
+</main>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const SOUND = 343, MAX_M = 4, CHIRP_MS = 20, AVG_PINGS = 2;
+let ctx, stream, mic, proc, src, gain, ring, pos = 0, timer = null, running = false;
+let rate, PERIOD, chirp, maxLag, skip, mps;
+let lastProfiles = [], baseline = null, calFrames = 0, calSum = null;
+let points = [], scanning = false, lastDir = null, view = '3d', yaw = -0.6, pitch = 0.9, live = null;
+let ori = { a: 0, b: 0, g: 0, ok: false };
+
+// ---------- direction from the motion sensors ----------
+window.addEventListener('deviceorientation', e => {
+  if (e.alpha == null) return;
+  ori = { a: e.alpha, b: e.beta, g: e.gamma, ok: true };
+});
+function pointing() {
+  // The bottom edge of the phone (device -Y axis), rotated into the room's frame.
+  const a = ori.a * Math.PI / 180, b = ori.b * Math.PI / 180;
+  return [Math.sin(a) * Math.cos(b), -Math.cos(a) * Math.cos(b), -Math.sin(b)];
+}
+
+// ---------- sonar engine (same as the echo test) ----------
+function makeChirp(f0, f1, ms) {
+  const n = Math.round(rate * ms / 1000), k = (f1 - f0) / (ms / 1000), c = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / rate, w = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (n - 1));
+    c[i] = Math.sin(2 * Math.PI * (f0 * t + 0.5 * k * t * t)) * w;
+  }
+  return c;
+}
+
+async function start() {
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  try {
+    if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) {
+      const r = await DeviceOrientationEvent.requestPermission();
+      if (r !== 'granted') $('msg').textContent = 'Motion access denied: dots will all point one way. Allow it in Safari settings.';
+    }
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+  } catch (e) {
+    $('msg').textContent = 'Permission problem: ' + e.message;
+    return false;
+  }
+  rate = ctx.sampleRate; mps = SOUND / rate / 2;
+  PERIOD = Math.round(rate / 8);
+  maxLag = Math.round(2 * MAX_M / SOUND * rate);
+  skip = Math.round(0.25 / mps);
+  ring = new Float32Array(2 * PERIOD); pos = 0;
+
+  mic = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(2048, 1, 1);
+  proc.onaudioprocess = e => {
+    const d = e.inputBuffer.getChannelData(0), L = ring.length;
+    for (let i = 0; i < d.length; i++) ring[(pos + i) % L] = d[i];
+    pos = (pos + d.length) % L;
+    e.outputBuffer.getChannelData(0).fill(0);
+  };
+  mic.connect(proc); proc.connect(ctx.destination);
+
+  gain = ctx.createGain(); gain.gain.value = 0.9; gain.connect(ctx.destination);
+  chirp = makeChirp(2000, 9000, CHIRP_MS);
+  const buf = ctx.createBuffer(1, PERIOD, rate); buf.getChannelData(0).set(chirp);
+  src = ctx.createBufferSource(); src.buffer = buf; src.loop = true; src.connect(gain); src.start();
+  timer = setInterval(analyze, 125);
+  $('msg').textContent = ori.ok ? 'Running. Hold Scan and turn slowly.' : 'Running, but no motion data yet. Move the phone a little.';
+  return true;
+}
+
+function stop() {
+  clearInterval(timer); timer = null;
+  try { src.stop(); } catch (e) {}
+  stream && stream.getTracks().forEach(t => t.stop());
+  ctx && ctx.close();
+}
+
+function analyze() {
+  const L = ring.length, buf = new Float32Array(L);
+  for (let i = 0; i < L; i++) buf[i] = ring[(pos + i) % L];
+  const n = chirp.length, span = PERIOD + maxLag, m = new Float32Array(span);
+  for (let j = 0; j < span; j++) {
+    let s = 0;
+    for (let i = 0; i < n; i++) s += buf[j + i] * chirp[i];
+    m[j] = Math.abs(s);
+  }
+  let start = 0;
+  for (let j = 1; j < PERIOD; j++) if (m[j] > m[start]) start = j;
+  const direct = m[start];
+  const sorted = Array.from(m).sort((a, b) => a - b), floor = sorted[sorted.length >> 1] + 1e-9;
+  if (direct / floor < 6) { $('msg').textContent = "Can't hear its own chirp. Volume up, silent switch off."; return; }
+
+  let tail = 0;
+  while (tail < maxLag && m[start + tail] > 0.04 * direct) tail++;
+  const blind = Math.min(maxLag - 10, Math.max(skip, Math.round(+$('minr').value / mps), tail + Math.round(0.05 / mps)));
+
+  let sm = new Float32Array(maxLag);
+  for (let j = 4; j < maxLag - 4; j++) { let s = 0; for (let k = -4; k <= 4; k++) s += m[start + j + k]; sm[j] = s / 9 / (direct + 1e-9); }
+
+  if (calFrames > 0) {
+    if (!calSum) calSum = new Float32Array(maxLag);
+    for (let j = 0; j < maxLag; j++) calSum[j] += sm[j];
+    if (--calFrames === 0) { baseline = calSum.map(v => v / 24); calSum = null; $('cal').textContent = 'Calibrated ✓'; }
+  }
+  if (baseline) sm = sm.map((v, j) => Math.max(0, v - baseline[j]));
+
+  lastProfiles.push(sm); if (lastProfiles.length > AVG_PINGS) lastProfiles.shift();
+  const avg = new Float32Array(maxLag);
+  for (const pr of lastProfiles) for (let j = 0; j < maxLag; j++) avg[j] += pr[j] / lastProfiles.length;
+
+  // Bumps that stand out from the fading tail
+  const W = Math.round(0.4 / mps);
+  const lv = Array.from(avg.subarray(blind)).sort((a, b) => a - b);
+  const eps = lv[Math.floor(lv.length * 0.2)] + 1e-9;
+  const det = new Float32Array(maxLag), win = [];
+  for (let j = blind; j < maxLag; j++) {
+    win.length = 0;
+    for (let k = Math.max(blind, j - W); k <= Math.min(maxLag - 1, j + W); k++) win.push(avg[k]);
+    win.sort((a, b) => a - b);
+    det[j] = avg[j] / (win[win.length >> 1] + eps);
+  }
+  const hs = Array.from(det.subarray(blind)).sort((a, b) => a - b);
+  const typical = hs[Math.floor(hs.length * 0.75)] + 1e-9;
+
+  // Up to 2 echoes per ping: the strongest, and a second one if it's nearly as strong
+  const peaks = [];
+  const used = new Uint8Array(maxLag);
+  for (let p = 0; p < 2; p++) {
+    let best = -1;
+    for (let j = blind; j < maxLag; j++) if (!used[j] && (best < 0 || det[j] > det[best])) best = j;
+    if (best < 0) break;
+    const snr = det[best] / typical;
+    if (snr < 3 || (peaks.length && snr < 0.7 * peaks[0].snr)) break;
+    peaks.push({ d: best * mps, snr });
+    const gap = Math.round(0.3 / mps);
+    for (let k = Math.max(0, best - gap); k < Math.min(maxLag, best + gap); k++) used[k] = 1;
+  }
+
+  const dir = pointing();
+  let steady = true;
+  if (lastDir) {
+    const dot = dir[0] * lastDir[0] + dir[1] * lastDir[1] + dir[2] * lastDir[2];
+    steady = Math.acos(Math.min(1, Math.max(-1, dot))) < 10 * Math.PI / 180;   // under ~80°/s
+  }
+  lastDir = dir;
+  live = { dir, d: peaks.length ? peaks[0].d : null };
+
+  const heading = ((ori.a % 360) + 360) % 360, tilt = -ori.b;
+  $('dir').textContent = `${heading.toFixed(0)}°, tilt ${tilt.toFixed(0)}°`;
+  $('dist').textContent = peaks.length ? peaks[0].d.toFixed(2) + ' m' : '–';
+
+  if (scanning) {
+    if (!steady) $('msg').textContent = 'Too fast: turn slower.';
+    else {
+      for (const pk of peaks) points.push({ x: dir[0] * pk.d, y: dir[1] * pk.d, z: dir[2] * pk.d, s: pk.snr });
+      if (points.length > 6000) points.splice(0, points.length - 6000);
+      $('count').textContent = points.length;
+      $('msg').textContent = peaks.length ? 'Scanning…' : 'Scanning… (no echo this way)';
+    }
+  }
+}
+
+// ---------- drawing ----------
+const cv = $('view');
+function fit() {
+  const r = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+  if (cv.width !== Math.round(r.width * d) || cv.height !== Math.round(r.height * d)) {
+    cv.width = Math.round(r.width * d); cv.height = Math.round(r.height * d);
+  }
+  return cv.getContext('2d');
+}
+const color = z => `hsl(${Math.max(0, Math.min(260, 200 - z * 90))} 85% 60%)`;   // low = blue, high = red
+
+function draw() {
+  const g = fit(), W = cv.width, H = cv.height, d = window.devicePixelRatio || 1;
+  g.fillStyle = '#06080c'; g.fillRect(0, 0, W, H);
+  const S = Math.min(W, H) / 9.2;                          // pixels per metre
+  let P;
+  if (view === 'top') {
+    P = p => [W / 2 + p.x * S, H / 2 - p.y * S, 0];
+    g.strokeStyle = '#1c2230'; g.lineWidth = d;
+    for (let r = 1; r <= 4; r++) { g.beginPath(); g.arc(W / 2, H / 2, r * S, 0, 2 * Math.PI); g.stroke(); }
+    g.fillStyle = '#4a5162'; g.font = `${11 * d}px system-ui`;
+    for (let r = 1; r <= 4; r++) g.fillText(r + ' m', W / 2 + r * S + 3 * d, H / 2 - 3 * d);
+  } else {
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+    P = p => {
+      const x = p.x * cy - p.y * sy, y = p.x * sy + p.y * cy;
+      return [W / 2 + x * S, H / 2 - (p.z * sp - y * cp) * S, p.z * cp + y * sp];
+    };
+    g.strokeStyle = '#1c2230'; g.lineWidth = d;
+    for (let r = 1; r <= 4; r++) {
+      g.beginPath();
+      for (let k = 0; k <= 48; k++) { const t = k / 48 * 2 * Math.PI, q = P({ x: r * Math.cos(t), y: r * Math.sin(t), z: 0 }); k ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1]); }
+      g.stroke();
+    }
+  }
+  const pts = view === 'top' ? points : points.map(p => ({ p, q: P(p) })).sort((a, b) => a.q[2] - b.q[2]);
+  const sz = 2.2 * d;
+  for (const it of pts) {
+    const p = it.p || it, q = it.q || P(p);
+    g.fillStyle = color(p.z); g.globalAlpha = Math.min(1, 0.35 + p.s / 12);
+    g.fillRect(q[0] - sz / 2, q[1] - sz / 2, sz, sz);
+  }
+  g.globalAlpha = 1;
+  const o = P({ x: 0, y: 0, z: 0 });
+  if (live) {
+    const e = P({ x: live.dir[0] * (live.d || 1.2), y: live.dir[1] * (live.d || 1.2), z: live.dir[2] * (live.d || 1.2) });
+    g.strokeStyle = live.d ? '#38e0b0' : '#3a4150'; g.lineWidth = 2 * d; g.setLineDash(live.d ? [] : [5 * d, 5 * d]);
+    g.beginPath(); g.moveTo(o[0], o[1]); g.lineTo(e[0], e[1]); g.stroke(); g.setLineDash([]);
+    if (live.d) { g.fillStyle = '#fff'; g.beginPath(); g.arc(e[0], e[1], 4 * d, 0, 2 * Math.PI); g.fill(); }
+  }
+  g.fillStyle = '#ff5d6c'; g.beginPath(); g.arc(o[0], o[1], 5 * d, 0, 2 * Math.PI); g.fill();
+  g.fillStyle = '#8a90a0'; g.font = `${12 * d}px system-ui`; g.fillText('you', o[0] + 8 * d, o[1] + 4 * d);
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+// drag to rotate the 3D view
+let drag = null;
+cv.addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY, yaw, pitch]; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', e => {
+  if (!drag || view !== '3d') return;
+  yaw = drag[2] + (e.clientX - drag[0]) * 0.01;
+  pitch = Math.max(0.05, Math.min(1.55, drag[3] + (e.clientY - drag[1]) * 0.01));
+});
+cv.addEventListener('pointerup', () => drag = null);
+
+// ---------- buttons ----------
+$('start').onclick = async () => {
+  if (!running) {
+    $('start').textContent = 'Starting…';
+    running = await start();
+    $('start').textContent = running ? 'Stop' : 'Start';
+    $('start').classList.toggle('stop', running);
+  } else { stop(); running = false; $('start').textContent = 'Start'; $('start').classList.remove('stop'); }
+};
+const scanOn = e => { e.preventDefault(); if (!running) { $('msg').textContent = 'Tap Start first.'; return; } scanning = true; lastDir = null; $('scan').classList.add('live'); $('scan').textContent = 'Scanning… turn slowly'; };
+const scanOff = () => { scanning = false; $('scan').classList.remove('live'); $('scan').textContent = 'Hold to scan'; };
+$('scan').addEventListener('pointerdown', scanOn);
+$('scan').addEventListener('pointerup', scanOff);
+$('scan').addEventListener('pointerleave', scanOff);
+$('scan').addEventListener('pointercancel', scanOff);
+$('clear').onclick = () => { points = []; $('count').textContent = 0; };
+$('cal').onclick = () => { if (!running) return; baseline = null; calSum = null; calFrames = 24; $('cal').textContent = 'Wave it around…'; };
+$('v3d').onclick = () => { view = '3d'; $('v3d').classList.add('on'); $('vtop').classList.remove('on'); };
+$('vtop').onclick = () => { view = 'top'; $('vtop').classList.add('on'); $('v3d').classList.remove('on'); };
+$('minr').oninput = () => { $('minrv').textContent = (+$('minr').value).toFixed(2); lastProfiles = []; };
+}
+</script>
+</body>
+</html>
