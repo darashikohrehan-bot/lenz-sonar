@@ -89,13 +89,19 @@ function makeChirp(f0, f1, ms) {
 }
 
 async function start() {
+  // Safari only allows these prompts at the exact moment of the tap, so ask BEFORE any waiting.
+  const motionAsk = (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission)
+    ? DeviceOrientationEvent.requestPermission() : Promise.resolve('granted');
   ctx = new (window.AudioContext || window.webkitAudioContext)();
-  await ctx.resume();
+  const audioWake = ctx.resume();
   try {
-    if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) {
-      const r = await DeviceOrientationEvent.requestPermission();
-      if (r !== 'granted') $('msg').textContent = 'Motion access denied: dots will all point one way. Allow it in Safari settings.';
-    }
+    const r = await motionAsk;
+    if (r !== 'granted') $('msg').textContent = 'Motion access denied: dots will all point one way. Allow it in Safari settings.';
+  } catch (e) {
+    $('msg').textContent = 'Motion permission problem: ' + e.message + '. Tap Start again.';
+  }
+  await audioWake;
+  try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
     });
@@ -289,8 +295,9 @@ cv.addEventListener('pointerup', () => drag = null);
 // ---------- buttons ----------
 $('start').onclick = async () => {
   if (!running) {
+    const starting = start();          // must be called first, right inside the tap
     $('start').textContent = 'Starting…';
-    running = await start();
+    running = await starting;
     $('start').textContent = running ? 'Stop' : 'Start';
     $('start').classList.toggle('stop', running);
   } else { stop(); running = false; $('start').textContent = 'Start'; $('start').classList.remove('stop'); }
