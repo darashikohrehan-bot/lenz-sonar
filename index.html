@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>LENZ echo test</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0d12;--panel:#151922;--line:#262b36;--ink:#e8eaf0;--dim:#8a90a0;--acc:#38e0b0;--warn:#ffb547;--bad:#ff5d6c}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:calc(18px + env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) 40px max(16px,env(safe-area-inset-left))}
+h1{font-size:26px;margin:0}
+.sub{color:var(--dim);margin:2px 0 14px}
+button{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 14px;min-height:44px}
+button.on{border-color:var(--acc);color:var(--acc)}
+#start{width:100%;background:var(--acc);color:#04140f;border:0;font-weight:700;font-size:18px;min-height:54px}
+#start.stop{background:var(--bad);color:#fff}
+.row{display:flex;gap:8px;align-items:center;margin:12px 0;flex-wrap:wrap}
+.row label{color:var(--dim);font-size:14px}
+input[type=range]{flex:1;min-width:120px;accent-color:var(--acc)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;margin:12px 0}
+.big{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+#dist{font-size:44px;font-weight:700;font-variant-numeric:tabular-nums}
+#verdict{font-weight:600}
+.ok{color:var(--acc)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+canvas{width:100%;display:block;border-radius:8px;background:#06080c}
+#now{height:140px}#fall{height:220px;margin-top:8px}
+.axis{display:flex;justify-content:space-between;color:var(--dim);font-size:12px;margin-top:4px}
+#settings{font-size:14px;color:var(--dim)}
+#settings b{color:var(--ink);font-weight:600}
+ol{padding-left:20px;color:var(--dim);font-size:15px}
+</style>
+</head>
+<body>
+<main>
+<h1>LENZ echo test</h1>
+<p class="sub">Can this phone hear its own echoes?</p>
+
+<button id="start">Start</button>
+<div class="row">
+  <label>Pitch</label>
+  <button id="low" class="on">Low 2–9 kHz</button>
+  <button id="high">High 12–19 kHz</button>
+</div>
+<div class="row"><label for="vol">Volume</label><input id="vol" type="range" min="0.1" max="1" step="0.05" value="0.8"></div>
+
+<div class="card">
+  <div class="big"><span id="verdict" class="warn">Not running</span><span id="dist">–</span></div>
+  <div id="status" style="color:var(--dim);font-size:14px">Flip off silent mode, volume up, then tap Start.</div>
+</div>
+
+<div class="card">
+  <canvas id="now"></canvas>
+  <div class="axis"><span>0 m</span><span>1</span><span>2</span><span>3</span><span>4 m</span></div>
+  <canvas id="fall"></canvas>
+  <div class="axis"><span>distance →</span><span>time ↓</span></div>
+</div>
+
+<div class="card" id="settings">Audio settings appear here after Start.</div>
+
+<ol>
+  <li>Stand <b>1 metre</b> from a wall, phone held out, bottom speaker pointing at it.</li>
+  <li>The big number should read about <b>1.0 m</b>. Step back to 2 m: it should follow.</li>
+  <li>The waterfall shows walls as steady bright lines. Walk slowly and watch one move.</li>
+  <li>Try both pitches. Whichever gives the steadier number wins.</li>
+</ol>
+</main>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const SOUND = 343, MAX_M = 4;
+let ctx, stream, mic, proc, src, gain, ring, pos = 0, timer = null, running = false;
+let rate, PERIOD, chirp, maxLag, skip, band = [2000, 9000];
+let water = [], recent = [];
+
+function makeChirp(f0, f1, ms) {
+  const n = Math.round(rate * ms / 1000), k = (f1 - f0) / (ms / 1000), c = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / rate, w = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (n - 1));
+    c[i] = Math.sin(2 * Math.PI * (f0 * t + 0.5 * k * t * t)) * w;
+  }
+  return c;
+}
+
+function playLoop() {
+  if (src) { try { src.stop(); } catch (e) {} }
+  chirp = makeChirp(band[0], band[1], 10);
+  const buf = ctx.createBuffer(1, PERIOD, rate);
+  buf.getChannelData(0).set(chirp);
+  src = ctx.createBufferSource(); src.buffer = buf; src.loop = true;
+  src.connect(gain); src.start();
+}
+
+async function start() {
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+  } catch (e) {
+    $('status').textContent = 'Microphone blocked: ' + e.message + '. Allow it in Settings > Safari > Microphone.';
+    return false;
+  }
+  rate = ctx.sampleRate;
+  PERIOD = Math.round(rate / 8);                    // 8 chirps per second
+  maxLag = Math.round(2 * MAX_M / SOUND * rate);
+  skip = Math.round(0.25 / (SOUND / rate / 2));     // ignore the first 25 cm
+  ring = new Float32Array(2 * PERIOD); pos = 0;
+
+  const s = stream.getAudioTracks()[0].getSettings();
+  const show = (name, v) => `${name}: <b class="${v === false ? 'ok' : v === true ? 'bad' : 'warn'}">${v === false ? 'off ✓' : v === true ? 'ON ✗' : 'unknown'}</b>`;
+  $('settings').innerHTML = [show('Echo cancellation', s.echoCancellation), show('Noise suppression', s.noiseSuppression),
+    show('Auto gain', s.autoGainControl)].join('<br>') + `<br>Sample rate: <b>${rate} Hz</b>` +
+    (s.echoCancellation === true ? '<br><span class="bad">The phone kept echo cancellation on, which erases echoes. Results may be weak.</span>' : '');
+
+  mic = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(2048, 1, 1);
+  proc.onaudioprocess = e => {
+    const d = e.inputBuffer.getChannelData(0), L = ring.length;
+    for (let i = 0; i < d.length; i++) ring[(pos + i) % L] = d[i];
+    pos = (pos + d.length) % L;
+    e.outputBuffer.getChannelData(0).fill(0);
+  };
+  mic.connect(proc); proc.connect(ctx.destination);
+
+  gain = ctx.createGain(); gain.gain.value = +$('vol').value; gain.connect(ctx.destination);
+  playLoop();
+  water = []; recent = [];
+  timer = setInterval(analyze, 125);
+  return true;
+}
+
+function stop() {
+  clearInterval(timer); timer = null;
+  try { src.stop(); } catch (e) {}
+  stream && stream.getTracks().forEach(t => t.stop());
+  ctx && ctx.close();
+  $('verdict').textContent = 'Stopped'; $('verdict').className = 'warn';
+}
+
+function analyze() {
+  // Copy the last 2 chirp-periods of mic audio, oldest first
+  const L = ring.length, buf = new Float32Array(L);
+  for (let i = 0; i < L; i++) buf[i] = ring[(pos + i) % L];
+  const n = chirp.length, span = PERIOD + maxLag, m = new Float32Array(span);
+  // Matched filter: slide the chirp along the recording; spikes = chirp or echo arriving
+  for (let j = 0; j < span; j++) {
+    let s = 0;
+    for (let i = 0; i < n; i++) s += buf[j + i] * chirp[i];
+    m[j] = Math.abs(s);
+  }
+  let start = 0;
+  for (let j = 1; j < PERIOD; j++) if (m[j] > m[start]) start = j;   // direct sound, speaker -> mic
+  const direct = m[start];
+  const sorted = Array.from(m).sort((a, b) => a - b), floor = sorted[Math.floor(sorted.length / 2)] + 1e-9;
+
+  const prof = new Float32Array(maxLag);
+  for (let j = 0; j < maxLag; j++) prof[j] = j < skip ? 0 : m[start + j] / (direct + 1e-9);
+  // smooth a little
+  const sm = new Float32Array(maxLag);
+  for (let j = 4; j < maxLag - 4; j++) { let s = 0; for (let k = -4; k <= 4; k++) s += prof[j + k]; sm[j] = s / 9; }
+
+  let best = skip;
+  for (let j = skip; j < maxLag; j++) if (sm[j] > sm[best]) best = j;
+  const echoRel = sm[best], bestM = best * SOUND / rate / 2;
+  const echoSnr = m[start + best] / floor, directSnr = direct / floor;
+
+  recent.push(bestM); if (recent.length > 8) recent.shift();
+  const mean = recent.reduce((a, b) => a + b, 0) / recent.length;
+  const spread = Math.sqrt(recent.reduce((a, b) => a + (b - mean) ** 2, 0) / recent.length);
+
+  let v, cls, msg;
+  if (directSnr < 6) { v = "Can't hear its own chirp"; cls = 'bad'; msg = 'Turn volume up, flip off silent mode, try the other pitch.'; }
+  else if (echoSnr < 4) { v = 'No clear echo'; cls = 'bad'; msg = 'Hears the chirp, but no echo stands out. Get closer to a wall (about 1 m).'; }
+  else if (spread > 0.15) { v = 'Echo heard, but jumpy'; cls = 'warn'; msg = `Strongest echo jumps around (±${spread.toFixed(2)} m). Hold still, point at a wall.`; }
+  else { v = 'Clear, steady echo ✓'; cls = 'ok'; msg = `Strongest echo ${bestM.toFixed(2)} m away (steady to ±${spread.toFixed(2)} m). This phone can do sonar.`; }
+  $('verdict').textContent = v; $('verdict').className = cls;
+  $('dist').textContent = echoSnr >= 4 ? mean.toFixed(2) + ' m' : '–';
+  const x = v => v > 999 ? '999+' : v.toFixed(0);
+  $('status').textContent = msg + `  [chirp ${x(directSnr)}× noise, echo ${x(echoSnr)}× noise]`;
+
+  water.unshift(sm); if (water.length > 90) water.pop();
+  draw(sm, best);
+}
+
+function fit(c) {
+  const r = c.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+  if (c.width !== Math.round(r.width * d)) { c.width = Math.round(r.width * d); c.height = Math.round(r.height * d); }
+  return c.getContext('2d');
+}
+
+function draw(p, best) {
+  const c1 = $('now'), g = fit(c1), W = c1.width, H = c1.height;
+  g.clearRect(0, 0, W, H);
+  g.strokeStyle = '#262b36'; g.lineWidth = 1;
+  for (let k = 1; k < 4; k++) { const x = W * k / 4; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
+  let mx = 0.02; for (const v of p) if (v > mx) mx = v;
+  g.strokeStyle = '#38e0b0'; g.lineWidth = 2 * (window.devicePixelRatio || 1); g.beginPath();
+  for (let j = 0; j < p.length; j++) { const x = j / p.length * W, y = H - p[j] / mx * H * 0.9; j ? g.lineTo(x, y) : g.moveTo(x, y); }
+  g.stroke();
+  g.fillStyle = '#ffb547'; g.fillRect(best / p.length * W - 2, 0, 4, H);
+
+  const c2 = $('fall'), f = fit(c2), W2 = c2.width, H2 = c2.height, rows = 90, rh = H2 / rows;
+  f.fillStyle = '#06080c'; f.fillRect(0, 0, W2, H2);
+  const cols = 160, cw = W2 / cols;
+  for (let r = 0; r < water.length; r++) {
+    const row = water[r]; let rm = 0.02; for (const v of row) if (v > rm) rm = v;
+    for (let c = 0; c < cols; c++) {
+      const j0 = Math.floor(c / cols * row.length), j1 = Math.floor((c + 1) / cols * row.length);
+      let v = 0; for (let j = j0; j < j1; j++) if (row[j] > v) v = row[j];
+      const a = Math.min(1, v / rm);
+      if (a < 0.08) continue;
+      f.fillStyle = `rgba(${Math.round(56 + 199 * a)},${Math.round(224 - 40 * a)},${Math.round(176 - 120 * a)},${a})`;
+      f.fillRect(c * cw, r * rh, cw + 1, rh + 1);
+    }
+  }
+}
+
+$('start').onclick = async () => {
+  if (!running) {
+    $('start').textContent = 'Starting…';
+    running = await start();
+    $('start').textContent = running ? 'Stop' : 'Start';
+    $('start').classList.toggle('stop', running);
+  } else {
+    stop(); running = false; $('start').textContent = 'Start'; $('start').classList.remove('stop');
+  }
+};
+$('vol').oninput = () => { if (gain) gain.gain.value = +$('vol').value; };
+const pick = (b, id) => { band = b; $('low').classList.toggle('on', id === 'low'); $('high').classList.toggle('on', id === 'high'); if (running) { playLoop(); recent = []; } };
+$('low').onclick = () => pick([2000, 9000], 'low');
+$('high').onclick = () => pick([12000, 19000], 'high');
+}
+</script>
+</body>
+</html>
