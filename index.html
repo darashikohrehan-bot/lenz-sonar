@@ -43,6 +43,7 @@ ol{padding-left:20px;color:var(--dim);font-size:15px}
   <button id="high">High 12–19 kHz</button>
 </div>
 <div class="row"><label for="vol">Volume</label><input id="vol" type="range" min="0.1" max="1" step="0.05" value="0.8"></div>
+<button id="cal" style="width:100%">Calibrate (wave the phone around for 3 s)</button>
 
 <div class="card">
   <div class="big"><span id="verdict" class="warn">Not running</span><span id="dist">–</span></div>
@@ -59,6 +60,7 @@ ol{padding-left:20px;color:var(--dim);font-size:15px}
 <div class="card" id="settings">Audio settings appear here after Start.</div>
 
 <ol>
+  <li>Tap Start, then <b>Calibrate</b>: wave the phone slowly in different directions for 3 seconds.</li>
   <li>Stand <b>1 metre</b> from a wall, phone held out, bottom speaker pointing at it.</li>
   <li>The big number should read about <b>1.0 m</b>. Step back to 2 m: it should follow.</li>
   <li>The waterfall shows walls as steady bright lines. Walk slowly and watch one move.</li>
@@ -73,6 +75,7 @@ const SOUND = 343, MAX_M = 4;
 let ctx, stream, mic, proc, src, gain, ring, pos = 0, timer = null, running = false;
 let rate, PERIOD, chirp, maxLag, skip, band = [2000, 9000];
 let water = [], recent = [];
+let baseline = null, calFrames = 0, calSum = null;     // the phone's own ringing, learned by Calibrate
 
 function makeChirp(f0, f1, ms) {
   const n = Math.round(rate * ms / 1000), k = (f1 - f0) / (ms / 1000), c = new Float32Array(n);
@@ -156,14 +159,33 @@ function analyze() {
   const direct = m[start];
   const sorted = Array.from(m).sort((a, b) => a - b), floor = sorted[Math.floor(sorted.length / 2)] + 1e-9;
 
+  // Blind zone: wait until the chirp's own ringing has died down (below 12% of the direct sound)
+  let tail = 0;
+  while (tail < maxLag && m[start + tail] > 0.12 * direct) tail++;
+  const blind = Math.min(maxLag - 10, Math.max(skip, tail + Math.round(0.05 / (SOUND / rate / 2))));
+
   const prof = new Float32Array(maxLag);
-  for (let j = 0; j < maxLag; j++) prof[j] = j < skip ? 0 : m[start + j] / (direct + 1e-9);
+  for (let j = 0; j < maxLag; j++) prof[j] = m[start + j] / (direct + 1e-9);
   // smooth a little
-  const sm = new Float32Array(maxLag);
+  let sm = new Float32Array(maxLag);
   for (let j = 4; j < maxLag - 4; j++) { let s = 0; for (let k = -4; k <= 4; k++) s += prof[j + k]; sm[j] = s / 9; }
 
-  let best = skip;
-  for (let j = skip; j < maxLag; j++) if (sm[j] > sm[best]) best = j;
+  // Calibration: learn the average profile while the phone is waved around, then subtract it
+  if (calFrames > 0) {
+    if (!calSum) calSum = new Float32Array(maxLag);
+    for (let j = 0; j < maxLag; j++) calSum[j] += sm[j];
+    calFrames--;
+    $('cal').textContent = `Calibrating… keep waving (${Math.ceil(calFrames / 8)} s)`;
+    if (calFrames === 0) {
+      baseline = calSum.map(v => v / 24); calSum = null;
+      $('cal').textContent = 'Calibrated ✓ (tap to redo)'; recent = [];
+    }
+  }
+  if (baseline) sm = sm.map((v, j) => Math.max(0, v - baseline[j]));
+  for (let j = 0; j < blind; j++) sm[j] = 0;
+
+  let best = blind;
+  for (let j = blind; j < maxLag; j++) if (sm[j] > sm[best]) best = j;
   const echoRel = sm[best], bestM = best * SOUND / rate / 2;
   const echoSnr = m[start + best] / floor, directSnr = direct / floor;
 
@@ -179,7 +201,8 @@ function analyze() {
   $('verdict').textContent = v; $('verdict').className = cls;
   $('dist').textContent = echoSnr >= 4 ? mean.toFixed(2) + ' m' : '–';
   const x = v => v > 999 ? '999+' : v.toFixed(0);
-  $('status').textContent = msg + `  [chirp ${x(directSnr)}× noise, echo ${x(echoSnr)}× noise]`;
+  const blindM = blind * SOUND / rate / 2;
+  $('status').textContent = msg + `  [chirp ${x(directSnr)}× noise, echo ${x(echoSnr)}× noise, blind below ${blindM.toFixed(2)} m${baseline ? ', calibrated' : ''}]`;
 
   water.unshift(sm); if (water.length > 90) water.pop();
   draw(sm, best);
@@ -228,8 +251,12 @@ $('start').onclick = async () => {
     stop(); running = false; $('start').textContent = 'Start'; $('start').classList.remove('stop');
   }
 };
-$('vol').oninput = () => { if (gain) gain.gain.value = +$('vol').value; };
-const pick = (b, id) => { band = b; $('low').classList.toggle('on', id === 'low'); $('high').classList.toggle('on', id === 'high'); if (running) { playLoop(); recent = []; } };
+$('vol').oninput = () => { if (gain) gain.gain.value = +$('vol').value; baseline = null; $('cal').textContent = 'Calibrate (wave the phone around for 3 s)'; };
+$('cal').onclick = () => {
+  if (!running) { $('status').textContent = 'Tap Start first, then Calibrate.'; return; }
+  baseline = null; calSum = null; calFrames = 24;   // 24 pings = 3 seconds
+};
+const pick = (b, id) => { band = b; $('low').classList.toggle('on', id === 'low'); $('high').classList.toggle('on', id === 'high'); if (running) { playLoop(); recent = []; baseline = null; $('cal').textContent = 'Calibrate (wave the phone around for 3 s)'; } };
 $('low').onclick = () => pick([2000, 9000], 'low');
 $('high').onclick = () => pick([12000, 19000], 'high');
 }
