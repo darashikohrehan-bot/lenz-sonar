@@ -74,7 +74,9 @@ const $ = id => document.getElementById(id);
 const SOUND = 343, MAX_M = 4;
 let ctx, stream, mic, proc, src, gain, ring, pos = 0, timer = null, running = false;
 let rate, PERIOD, chirp, maxLag, skip, band = [2000, 9000];
-let water = [], recent = [];
+let water = [], recent = [], lastProfiles = [];
+const AVG_PINGS = 4;          // average this many pings before picking the echo
+const CHIRP_MS = 20;          // longer chirp = more energy = clearer echo
 let baseline = null, calFrames = 0, calSum = null;     // the phone's own ringing, learned by Calibrate
 
 function makeChirp(f0, f1, ms) {
@@ -88,7 +90,7 @@ function makeChirp(f0, f1, ms) {
 
 function playLoop() {
   if (src) { try { src.stop(); } catch (e) {} }
-  chirp = makeChirp(band[0], band[1], 10);
+  chirp = makeChirp(band[0], band[1], CHIRP_MS);
   const buf = ctx.createBuffer(1, PERIOD, rate);
   buf.getChannelData(0).set(chirp);
   src = ctx.createBufferSource(); src.buffer = buf; src.loop = true;
@@ -184,14 +186,22 @@ function analyze() {
   if (baseline) sm = sm.map((v, j) => Math.max(0, v - baseline[j]));
   for (let j = 0; j < blind; j++) sm[j] = 0;
 
+  // Average the last few pings: random noise cancels out, real echoes stay
+  lastProfiles.push(sm); if (lastProfiles.length > AVG_PINGS) lastProfiles.shift();
+  const avg = new Float32Array(maxLag);
+  for (const pr of lastProfiles) for (let j = 0; j < maxLag; j++) avg[j] += pr[j] / lastProfiles.length;
+  sm = avg;
+
   let best = blind;
   for (let j = blind; j < maxLag; j++) if (sm[j] > sm[best]) best = j;
   const echoRel = sm[best], bestM = best * SOUND / rate / 2;
   const echoSnr = m[start + best] / floor, directSnr = direct / floor;
 
-  recent.push(bestM); if (recent.length > 8) recent.shift();
-  const mean = recent.reduce((a, b) => a + b, 0) / recent.length;
-  const spread = Math.sqrt(recent.reduce((a, b) => a + (b - mean) ** 2, 0) / recent.length);
+  recent.push(bestM); if (recent.length > 10) recent.shift();
+  // Median ignores the odd wild reading; spread = typical distance from the median
+  const srt = [...recent].sort((a, b) => a - b), mean = srt[Math.floor(srt.length / 2)];
+  const dev = recent.map(v => Math.abs(v - mean)).sort((a, b) => a - b);
+  const spread = dev[Math.floor(dev.length / 2)];
 
   let v, cls, msg;
   if (directSnr < 6) { v = "Can't hear its own chirp"; cls = 'bad'; msg = 'Turn volume up, flip off silent mode, try the other pitch.'; }
@@ -199,7 +209,8 @@ function analyze() {
   else if (spread > 0.15) { v = 'Echo heard, but jumpy'; cls = 'warn'; msg = `Strongest echo jumps around (±${spread.toFixed(2)} m). Hold still, point at a wall.`; }
   else { v = 'Clear, steady echo ✓'; cls = 'ok'; msg = `Strongest echo ${bestM.toFixed(2)} m away (steady to ±${spread.toFixed(2)} m). This phone can do sonar.`; }
   $('verdict').textContent = v; $('verdict').className = cls;
-  $('dist').textContent = echoSnr >= 4 ? mean.toFixed(2) + ' m' : '–';
+  if (echoSnr >= 4) { $('dist').textContent = mean.toFixed(2) + ' m'; $('dist').style.opacity = 1; }
+  else $('dist').style.opacity = 0.35;           // weak ping: keep the last good number, dimmed
   const x = v => v > 999 ? '999+' : v.toFixed(0);
   const blindM = blind * SOUND / rate / 2;
   $('status').textContent = msg + `  [chirp ${x(directSnr)}× noise, echo ${x(echoSnr)}× noise, blind below ${blindM.toFixed(2)} m${baseline ? ', calibrated' : ''}]`;
@@ -254,9 +265,9 @@ $('start').onclick = async () => {
 $('vol').oninput = () => { if (gain) gain.gain.value = +$('vol').value; baseline = null; $('cal').textContent = 'Calibrate (wave the phone around for 3 s)'; };
 $('cal').onclick = () => {
   if (!running) { $('status').textContent = 'Tap Start first, then Calibrate.'; return; }
-  baseline = null; calSum = null; calFrames = 24;   // 24 pings = 3 seconds
+  baseline = null; calSum = null; calFrames = 24; lastProfiles = [];   // 24 pings = 3 seconds
 };
-const pick = (b, id) => { band = b; $('low').classList.toggle('on', id === 'low'); $('high').classList.toggle('on', id === 'high'); if (running) { playLoop(); recent = []; baseline = null; $('cal').textContent = 'Calibrate (wave the phone around for 3 s)'; } };
+const pick = (b, id) => { band = b; $('low').classList.toggle('on', id === 'low'); $('high').classList.toggle('on', id === 'high'); if (running) { playLoop(); recent = []; lastProfiles = []; baseline = null; $('cal').textContent = 'Calibrate (wave the phone around for 3 s)'; } };
 $('low').onclick = () => pick([2000, 9000], 'low');
 $('high').onclick = () => pick([12000, 19000], 'high');
 }
