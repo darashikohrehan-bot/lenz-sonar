@@ -43,7 +43,7 @@ ol{padding-left:20px;color:var(--dim);font-size:15px}
   <button id="high">High 12–19 kHz</button>
 </div>
 <div class="row"><label for="vol">Volume</label><input id="vol" type="range" min="0.1" max="1" step="0.05" value="0.8"></div>
-<div class="row"><label for="minr">Ignore closer than <b id="minrv">0.50</b> m</label><input id="minr" type="range" min="0.25" max="1.2" step="0.05" value="0.5"></div>
+<div class="row"><label for="minr">Ignore closer than <b id="minrv">0.40</b> m</label><input id="minr" type="range" min="0.25" max="1.2" step="0.05" value="0.4"></div>
 <button id="cal" style="width:100%">Calibrate (wave the phone around for 3 s)</button>
 
 <div class="card">
@@ -194,10 +194,26 @@ function analyze() {
   for (const pr of lastProfiles) for (let j = 0; j < maxLag; j++) avg[j] += pr[j] / lastProfiles.length;
   sm = avg;
 
+  // Find HUMPS that stand out from the fading tail, not just the highest point.
+  // For each distance: how many times louder is it than the typical level around it (±40 cm)?
+  const W = Math.round(0.4 / (SOUND / rate / 2));
+  const lv = Array.from(sm.subarray(blind)).sort((a, b) => a - b);
+  const eps = lv[Math.floor(lv.length * 0.2)] + 1e-9;        // quiet floor, so pure noise doesn't win
+  const det = new Float32Array(maxLag), win = [];
+  for (let j = blind; j < maxLag; j++) {
+    win.length = 0;
+    for (let k = Math.max(blind, j - W); k <= Math.min(maxLag - 1, j + W); k++) win.push(sm[k]);
+    win.sort((a, b) => a - b);
+    det[j] = sm[j] / (win[win.length >> 1] + eps);
+  }
   let best = blind;
-  for (let j = blind; j < maxLag; j++) if (sm[j] > sm[best]) best = j;
-  const echoRel = sm[best], bestM = best * SOUND / rate / 2;
-  const echoSnr = m[start + best] / floor, directSnr = direct / floor;
+  for (let j = blind; j < maxLag; j++) if (det[j] > det[best]) best = j;
+  const bestM = best * SOUND / rate / 2;
+  // How much the best hump stands out from the typical hump size
+  const hs = Array.from(det.subarray(blind)).sort((a, b) => a - b);
+  const typical = hs[Math.floor(hs.length * 0.75)] + 1e-9;
+  const echoSnr = det[best] / typical, directSnr = direct / floor;
+  sm = det;
 
   recent.push(bestM); if (recent.length > 10) recent.shift();
   // Median ignores the odd wild reading; spread = typical distance from the median
@@ -207,11 +223,11 @@ function analyze() {
 
   let v, cls, msg;
   if (directSnr < 6) { v = "Can't hear its own chirp"; cls = 'bad'; msg = 'Turn volume up, flip off silent mode, try the other pitch.'; }
-  else if (echoSnr < 4) { v = 'No clear echo'; cls = 'bad'; msg = 'Hears the chirp, but no echo stands out. Get closer to a wall (about 1 m).'; }
+  else if (echoSnr < 3) { v = 'No clear echo'; cls = 'bad'; msg = 'Hears the chirp, but no echo stands out. Get closer to a wall (about 1 m).'; }
   else if (spread > 0.15) { v = 'Echo heard, but jumpy'; cls = 'warn'; msg = `Strongest echo jumps around (±${spread.toFixed(2)} m). Hold still, point at a wall.`; }
   else { v = 'Clear, steady echo ✓'; cls = 'ok'; msg = `Strongest echo ${bestM.toFixed(2)} m away (steady to ±${spread.toFixed(2)} m). This phone can do sonar.`; }
   $('verdict').textContent = v; $('verdict').className = cls;
-  if (echoSnr >= 4) { $('dist').textContent = mean.toFixed(2) + ' m'; $('dist').style.opacity = 1; }
+  if (echoSnr >= 3) { $('dist').textContent = mean.toFixed(2) + ' m'; $('dist').style.opacity = 1; }
   else $('dist').style.opacity = 0.35;           // weak ping: keep the last good number, dimmed
   const x = v => v > 999 ? '999+' : v.toFixed(0);
   const blindM = blind * SOUND / rate / 2;
@@ -264,7 +280,7 @@ $('start').onclick = async () => {
     stop(); running = false; $('start').textContent = 'Start'; $('start').classList.remove('stop');
   }
 };
-$('vol').oninput = () => { if (gain) gain.gain.value = +$('vol').value; baseline = null; $('cal').textContent = 'Calibrate (wave the phone around for 3 s)'; };
+$('vol').oninput = () => { if (gain) gain.gain.value = +$('vol').value; };
 $('minr').oninput = () => { $('minrv').textContent = (+$('minr').value).toFixed(2); recent = []; lastProfiles = []; };
 $('cal').onclick = () => {
   if (!running) { $('status').textContent = 'Tap Start first, then Calibrate.'; return; }
