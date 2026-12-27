@@ -43,6 +43,7 @@ ol{padding-left:20px;color:var(--dim);font-size:15px}
   <button id="high">High 12–19 kHz</button>
 </div>
 <div class="row"><label for="vol">Volume</label><input id="vol" type="range" min="0.1" max="1" step="0.05" value="0.8"></div>
+<div class="row"><label for="minr">Ignore closer than <b id="minrv">0.50</b> m</label><input id="minr" type="range" min="0.25" max="1.2" step="0.05" value="0.5"></div>
 <button id="cal" style="width:100%">Calibrate (wave the phone around for 3 s)</button>
 
 <div class="card">
@@ -163,8 +164,9 @@ function analyze() {
 
   // Blind zone: wait until the chirp's own ringing has died down (below 12% of the direct sound)
   let tail = 0;
-  while (tail < maxLag && m[start + tail] > 0.12 * direct) tail++;
-  const blind = Math.min(maxLag - 10, Math.max(skip, tail + Math.round(0.05 / (SOUND / rate / 2))));
+  while (tail < maxLag && m[start + tail] > 0.04 * direct) tail++;
+  const minSamples = Math.round(+$('minr').value / (SOUND / rate / 2));
+  const blind = Math.min(maxLag - 10, Math.max(skip, minSamples, tail + Math.round(0.05 / (SOUND / rate / 2))));
 
   const prof = new Float32Array(maxLag);
   for (let j = 0; j < maxLag; j++) prof[j] = m[start + j] / (direct + 1e-9);
@@ -263,6 +265,7 @@ $('start').onclick = async () => {
   }
 };
 $('vol').oninput = () => { if (gain) gain.gain.value = +$('vol').value; baseline = null; $('cal').textContent = 'Calibrate (wave the phone around for 3 s)'; };
+$('minr').oninput = () => { $('minrv').textContent = (+$('minr').value).toFixed(2); recent = []; lastProfiles = []; };
 $('cal').onclick = () => {
   if (!running) { $('status').textContent = 'Tap Start first, then Calibrate.'; return; }
   baseline = null; calSum = null; calFrames = 24; lastProfiles = [];   // 24 pings = 3 seconds
